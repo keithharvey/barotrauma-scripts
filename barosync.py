@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Manage Barotrauma multiplayer saves: list, sync to cloud via rclone, track a shared campaign."""
+"""Manage Barotrauma multiplayer saves: sync to cloud via rclone, grouped into projects
+(a shared Drive folder + optional Discord webhook) that each hold tracked campaigns."""
 
 import argparse
 import json
@@ -8,44 +9,40 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-ENV_FILE = Path(__file__).resolve().parent / ".env"
+HERE = Path(__file__).resolve().parent
+CONFIG_FILE = HERE / "barosync.json"
 DEFAULT_REMOTE = "BazziteBackups:Barotrauma-Saves"
 
 
-def env_load() -> dict[str, str]:
-    cfg: dict[str, str] = {}
-    if ENV_FILE.exists():
-        for line in ENV_FILE.read_text().splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            cfg[k.strip()] = v.strip().strip('"').strip("'")
+def base_remote() -> str:
+    return os.environ.get("BAROTRAUMA_REMOTE") or DEFAULT_REMOTE
+
+
+def cfg_load() -> dict:
+    cfg = json.loads(CONFIG_FILE.read_text()) if CONFIG_FILE.exists() else {}
+    cfg.setdefault("projects", {})
+    cfg.setdefault("active", {})
+    if "default" not in cfg["projects"]:
+        cfg["projects"]["default"] = {"remote": base_remote(), "webhook": None, "thread_id": None, "campaigns": {}}
+    cfg["active"].setdefault("project", "default")
     return cfg
 
 
-def env_set(updates: dict[str, str | None]) -> None:
-    cfg = env_load()
-    for k, v in updates.items():
-        if v is None:
-            cfg.pop(k, None)
-        else:
-            cfg[k] = v
-    ENV_FILE.write_text("".join(f"{k}={v}\n" for k, v in cfg.items()))
+def cfg_save(cfg: dict) -> None:
+    CONFIG_FILE.write_text(json.dumps(cfg, indent=2) + "\n")
 
 
-CONFIG = env_load()
-
-
-def resolve_remote(arg: str | None) -> str:
-    return arg or os.environ.get("BAROTRAUMA_REMOTE") or CONFIG.get("BAROTRAUMA_REMOTE") or DEFAULT_REMOTE
+def active_project(cfg: dict) -> dict:
+    return cfg["projects"][cfg["active"]["project"]]
 
 
 def save_dir() -> Path:
-    if override := os.environ.get("BAROTRAUMA_SAVE_DIR") or CONFIG.get("BAROTRAUMA_SAVE_DIR"):
+    if override := os.environ.get("BAROTRAUMA_SAVE_DIR"):
         return Path(override)
     sub = Path("Daedalic Entertainment GmbH") / "Barotrauma" / "Multiplayer"
     if os.name == "nt":
@@ -137,12 +134,26 @@ def fmt_size(n: int) -> str:
     return f"{val:.1f}TB"
 
 
-def print_table(saves: list[Save]) -> None:
+def notify(proj: dict, content: str) -> None:
+    wh = proj.get("webhook")
+    if not wh:
+        return
+    url = wh
+    if proj.get("thread_id"):
+        url += ("&" if "?" in url else "?") + "thread_id=" + str(proj["thread_id"])
+    data = json.dumps({"content": content}).encode()
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=10)
+    except urllib.error.URLError as e:
+        print(f"  (discord notify failed: {e})")
+
+
+def print_saves(saves: list[Save], tracked: str | None) -> None:
     if not saves:
         print(f"No saves found in {save_dir()}")
         return
     w = max(len(s.name) for s in saves)
-    tracked = CONFIG.get("BAROTRAUMA_CAMPAIGN")
     for i, s in enumerate(saves, 1):
         mark = " *" if s.name == tracked else "  "
         nochar = "  (no CharacterData!)" if not s.chardata.exists() else ""
@@ -177,15 +188,22 @@ def do_pull(name: str, remote: str) -> None:
     rclone("copy", f"{remote}/{name}", str(d))
 
 
-# --- commands ---------------------------------------------------------------
+def project_remote(cfg: dict, override: str | None) -> str:
+    return override or active_project(cfg)["remote"]
+
+
+# --- save commands ----------------------------------------------------------
 
 
 def cmd_list(args) -> int:
-    print_table(local_saves())
+    cfg = cfg_load()
+    print_saves(local_saves(), cfg["active"].get("campaign"))
     return 0
 
 
 def cmd_upload(args) -> int:
+    cfg = cfg_load()
+    remote = project_remote(cfg, args.remote)
     saves = local_saves()
     if args.name:
         save = find_save(args.name)
@@ -196,31 +214,35 @@ def cmd_upload(args) -> int:
         if not saves:
             print(f"No saves found in {save_dir()}")
             return 1
-        print_table(saves)
+        print_saves(saves, cfg["active"].get("campaign"))
         i = prompt_index(len(saves), "Upload which save?")
         if i is None:
             return 1
         save = saves[i]
-    do_push(save, args.remote)
+    do_push(save, remote)
     print("Done.")
     return 0
 
 
 def cmd_sync(args) -> int:
+    cfg = cfg_load()
+    remote = project_remote(cfg, args.remote)
     saves = local_saves()
     if not saves:
         print(f"No saves found in {save_dir()}")
         return 1
     for save in saves:
-        do_push(save, args.remote)
-    print(f"Synced {len(saves)} save(s).")
+        do_push(save, remote)
+    print(f"Synced {len(saves)} save(s) -> {remote}")
     return 0
 
 
 def cmd_remote(args) -> int:
-    names = remote_saves(args.remote)
+    cfg = cfg_load()
+    remote = project_remote(cfg, args.remote)
+    names = remote_saves(remote)
     if not names:
-        print(f"No saves found at {args.remote}")
+        print(f"No saves found at {remote}")
         return 0
     for n in names:
         print(n)
@@ -228,9 +250,11 @@ def cmd_remote(args) -> int:
 
 
 def cmd_download(args) -> int:
-    names = remote_saves(args.remote)
+    cfg = cfg_load()
+    remote = project_remote(cfg, args.remote)
+    names = remote_saves(remote)
     if not names:
-        print(f"No saves found at {args.remote}")
+        print(f"No saves found at {remote}")
         return 1
     if args.name:
         if args.name not in names:
@@ -244,24 +268,123 @@ def cmd_download(args) -> int:
         if i is None:
             return 1
         name = names[i]
-    do_pull(name, args.remote)
+    do_pull(name, remote)
     print("Done. Restart Barotrauma to see it.")
     return 0
 
 
+# --- project commands -------------------------------------------------------
+
+
+def cmd_project_list(args) -> int:
+    cfg = cfg_load()
+    active = cfg["active"]["project"]
+    for name, p in cfg["projects"].items():
+        mark = "*" if name == active else " "
+        wh = "discord" if p.get("webhook") else "no-webhook"
+        print(f"{mark} {name}  ({p['remote']})  [{wh}, {len(p.get('campaigns', {}))} campaign(s)]")
+    return 0
+
+
+def cmd_project_new(args) -> int:
+    cfg = cfg_load()
+    if args.name in cfg["projects"]:
+        print(f"Project {args.name!r} already exists.")
+        return 1
+    cfg["projects"][args.name] = {
+        "remote": args.proj_remote or f"{base_remote()}/{args.name}",
+        "webhook": args.webhook,
+        "thread_id": args.thread_id,
+        "campaigns": {},
+    }
+    cfg["active"]["project"] = args.name
+    cfg["active"].pop("campaign", None)
+    cfg_save(cfg)
+    print(f"Created and switched to project {args.name!r} -> {cfg['projects'][args.name]['remote']}")
+    return 0
+
+
+def cmd_project_use(args) -> int:
+    cfg = cfg_load()
+    if args.name not in cfg["projects"]:
+        print(f"No project named {args.name!r}.")
+        return 1
+    cfg["active"]["project"] = args.name
+    cfg["active"].pop("campaign", None)
+    cfg_save(cfg)
+    print(f"Switched to project {args.name!r}.")
+    return 0
+
+
+def cmd_project_set(args) -> int:
+    cfg = cfg_load()
+    if args.name not in cfg["projects"]:
+        print(f"No project named {args.name!r}.")
+        return 1
+    p = cfg["projects"][args.name]
+    if args.proj_remote is not None:
+        p["remote"] = args.proj_remote
+    if args.webhook is not None:
+        p["webhook"] = args.webhook or None
+    if args.thread_id is not None:
+        p["thread_id"] = args.thread_id or None
+    cfg_save(cfg)
+    print(f"Updated project {args.name!r}.")
+    return 0
+
+
+def cmd_project_show(args) -> int:
+    cfg = cfg_load()
+    name = args.name or cfg["active"]["project"]
+    if name not in cfg["projects"]:
+        print(f"No project named {args.name!r}.")
+        return 1
+    p = cfg["projects"][name]
+    wh = p.get("webhook")
+    masked = (wh[:38] + "…") if wh else "—"
+    print(f"project   : {name}{'  (active)' if name == cfg['active']['project'] else ''}")
+    print(f"remote    : {p['remote']}")
+    print(f"webhook   : {masked}")
+    print(f"thread_id : {p.get('thread_id') or '—'}")
+    camps = p.get("campaigns", {})
+    print(f"campaigns : {', '.join(camps) if camps else '—'}")
+    return 0
+
+
+def cmd_project_rm(args) -> int:
+    cfg = cfg_load()
+    if args.name == "default":
+        print("Cannot remove the default project.")
+        return 1
+    if args.name not in cfg["projects"]:
+        print(f"No project named {args.name!r}.")
+        return 1
+    del cfg["projects"][args.name]
+    if cfg["active"]["project"] == args.name:
+        cfg["active"]["project"] = "default"
+        cfg["active"].pop("campaign", None)
+    cfg_save(cfg)
+    print(f"Removed project {args.name!r} (Drive folder left untouched).")
+    return 0
+
+
+# --- campaign tracking ------------------------------------------------------
+
+
 def cmd_track(args) -> int:
+    cfg = cfg_load()
+    proj = active_project(cfg)
+    remote = proj["remote"]
     if args.name:
         name = args.name
     else:
         locals_ = local_saves()
-        rems = remote_saves(args.remote)
-        order = [s.name for s in locals_]
-        order += [n for n in rems if n not in order]
+        rems = remote_saves(remote)
+        order = [s.name for s in locals_] + [n for n in rems if n not in {s.name for s in locals_}]
         if not order:
-            print("No saves found locally or on the remote.")
+            print(f"No saves found locally or at {remote}.")
             return 1
-        loc = {s.name for s in locals_}
-        rem = set(rems)
+        loc, rem = {s.name for s in locals_}, set(rems)
         for i, n in enumerate(order, 1):
             where = "/".join(w for w, ok in (("local", n in loc), ("remote", n in rem)) if ok)
             print(f"{i:>2}. {n}  [{where}]")
@@ -269,76 +392,89 @@ def cmd_track(args) -> int:
         if i is None:
             return 1
         name = order[i]
-    env_set({"BAROTRAUMA_CAMPAIGN": name, "BAROTRAUMA_REMOTE": args.remote, "BAROTRAUMA_LAST_SYNC": "0"})
-    print(f"Tracking campaign {name!r} on {args.remote}.")
-    print("Run `barosync.py status` to check sync, or `barosync.py watch` to auto-sync.")
+    proj.setdefault("campaigns", {})[name] = {"last_sync": 0}
+    cfg["active"]["campaign"] = name
+    cfg_save(cfg)
+    print(f"Tracking {name!r} in project {cfg['active']['project']!r} ({remote}/{name}).")
+    print("`barosync.py status` to check, `barosync.py watch` to auto-sync.")
     return 0
 
 
 def cmd_untrack(args) -> int:
-    env_set({"BAROTRAUMA_CAMPAIGN": None, "BAROTRAUMA_LAST_SYNC": None})
-    print("Stopped tracking.")
+    cfg = cfg_load()
+    cfg["active"].pop("campaign", None)
+    cfg_save(cfg)
+    print("Stopped tracking the active campaign.")
     return 0
 
 
-def tracked_campaign() -> str | None:
-    return CONFIG.get("BAROTRAUMA_CAMPAIGN")
-
-
-def reconcile(name: str, remote: str, force: str | None) -> str:
-    """Sync one campaign. Returns a status word. Mutates BAROTRAUMA_LAST_SYNC."""
+def reconcile(cfg: dict, name: str, force: str | None) -> str:
+    """Sync one campaign in the active project. Returns a status word; persists last_sync."""
+    proj = active_project(cfg)
+    remote = proj["remote"]
     lm = local_mtime(name)
     rm = remote_mtime(remote, name)
+    rec = proj.setdefault("campaigns", {}).setdefault(name, {"last_sync": 0})
+
+    def mark(ts):
+        rec["last_sync"] = ts
+        cfg_save(cfg)
+
     if lm is None and rm is None:
         return "missing"
     if force == "push" or rm is None:
         do_push(find_save(name), remote)
-        env_set({"BAROTRAUMA_LAST_SYNC": str(local_mtime(name))})
+        mark(local_mtime(name))
         return "pushed"
     if force == "pull" or lm is None:
         do_pull(name, remote)
-        env_set({"BAROTRAUMA_LAST_SYNC": str(remote_mtime(remote, name))})
+        mark(remote_mtime(remote, name))
         return "pulled"
     if abs(lm - rm) <= 2:
         return "in-sync"
-    last = float(CONFIG.get("BAROTRAUMA_LAST_SYNC") or 0)
-    local_changed = lm > last + 2
-    remote_changed = rm > last + 2
-    if local_changed and remote_changed:
+    last = float(rec.get("last_sync") or 0)
+    if lm > last + 2 and rm > last + 2:
         return "conflict"
     if lm > rm:
         do_push(find_save(name), remote)
-        env_set({"BAROTRAUMA_LAST_SYNC": str(lm)})
+        mark(lm)
         return "pushed"
     do_pull(name, remote)
-    env_set({"BAROTRAUMA_LAST_SYNC": str(remote_mtime(remote, name))})
+    mark(remote_mtime(remote, name))
     return "pulled"
 
 
-def report(name: str, status: str, remote: str) -> None:
+def report(cfg: dict, name: str, status: str) -> str:
+    remote = active_project(cfg)["remote"]
     msgs = {
-        "missing": f"campaign {name!r} not found locally or on {remote}",
+        "missing": f"campaign {name!r} not found locally or at {remote}",
         "in-sync": f"{name}: in sync",
-        "pushed": f"{name}: uploaded local changes",
-        "pulled": f"{name}: downloaded remote changes (restart Barotrauma to see them)",
+        "pushed": f"📤 {name}: uploaded local changes",
+        "pulled": f"📥 {name}: downloaded remote changes (restart Barotrauma to see them)",
         "conflict": (
-            f"{name}: CONFLICT — local and remote both changed since last sync.\n"
-            f"  Resolve with `barosync.py status` then `--force-push` or `--force-pull`."
+            f"⚠️ {name}: CONFLICT — local and remote both changed since last sync.\n"
+            f"  Resolve with `barosync.py watch --force-push` or `--force-pull`."
         ),
     }
-    print(msgs.get(status, f"{name}: {status}"))
+    msg = msgs.get(status, f"{name}: {status}")
+    print(msg)
+    return msg
 
 
 def cmd_status(args) -> int:
-    name = args.campaign or tracked_campaign()
+    cfg = cfg_load()
+    proj = active_project(cfg)
+    remote = proj["remote"]
+    name = args.campaign or cfg["active"].get("campaign")
     if not name:
         print("No campaign tracked. Run `barosync.py track`.")
         return 1
     lm = local_mtime(name)
-    rm = remote_mtime(args.remote, name)
-    last = float(CONFIG.get("BAROTRAUMA_LAST_SYNC") or 0)
+    rm = remote_mtime(remote, name)
+    last = float(proj.get("campaigns", {}).get(name, {}).get("last_sync") or 0)
+    print(f"project  : {cfg['active']['project']}")
     print(f"campaign : {name}")
-    print(f"remote   : {args.remote}/{name}")
+    print(f"remote   : {remote}/{name}")
     print(f"local    : {fmt_age(lm)}")
     print(f"remote at: {fmt_age(rm)}")
     print(f"last sync: {fmt_age(last) if last else '—'}")
@@ -351,7 +487,7 @@ def cmd_status(args) -> int:
     elif abs(lm - rm) <= 2:
         verdict = "in sync"
     elif lm > last + 2 and rm > last + 2:
-        verdict = "CONFLICT (both changed)"
+        verdict = "CONFLICT (both changed since last sync)"
     elif lm > rm:
         verdict = "local newer — would push"
     else:
@@ -361,22 +497,25 @@ def cmd_status(args) -> int:
 
 
 def cmd_watch(args) -> int:
-    name = args.campaign or tracked_campaign()
+    cfg = cfg_load()
+    name = args.campaign or cfg["active"].get("campaign")
     if not name:
         print("No campaign tracked. Run `barosync.py track` first.")
         return 1
     force = "push" if args.force_push else "pull" if args.force_pull else None
-    print(f"Watching {name!r} on {args.remote} every {args.interval}s. Ctrl-C to stop.", flush=True)
+    remote = active_project(cfg)["remote"]
+    print(f"Watching {name!r} ({remote}/{name}) every {args.interval}s. Ctrl-C to stop.", flush=True)
     last_status = None
     try:
         while True:
-            global CONFIG
-            CONFIG = env_load()
-            status = reconcile(name, args.remote, force)
-            force = None  # forced direction applies once
+            cfg = cfg_load()
+            status = reconcile(cfg, name, force)
+            force = None
             if status != last_status or status in ("pushed", "pulled", "conflict"):
                 print(f"[{datetime.now():%H:%M:%S}] ", end="")
-                report(name, status, args.remote)
+                msg = report(cfg, name, status)
+                if status in ("pushed", "pulled", "conflict"):
+                    notify(active_project(cfg), msg)
                 last_status = status
                 sys.stdout.flush()
             time.sleep(args.interval)
@@ -387,27 +526,46 @@ def cmd_watch(args) -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--remote", default=None, help=f"rclone remote:path (default: tracked, env, or {DEFAULT_REMOTE})")
+    p.add_argument("--remote", default=None, help="override the active project's rclone remote:path")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("list", help="list local saves, newest first").set_defaults(fn=cmd_list)
 
-    up = sub.add_parser("upload", help="upload one save (interactive if no name)")
+    up = sub.add_parser("upload", help="upload one save to the active project (interactive if no name)")
     up.add_argument("name", nargs="?")
     up.set_defaults(fn=cmd_upload)
 
-    dn = sub.add_parser("download", help="download one save from the remote")
+    dn = sub.add_parser("download", help="download one save from the active project")
     dn.add_argument("name", nargs="?")
     dn.set_defaults(fn=cmd_download)
 
-    sub.add_parser("sync", help="upload all local saves").set_defaults(fn=cmd_sync)
-    sub.add_parser("remote", help="list saves on the remote").set_defaults(fn=cmd_remote)
+    sub.add_parser("sync", help="upload all local saves to the active project").set_defaults(fn=cmd_sync)
+    sub.add_parser("remote", help="list saves in the active project's remote").set_defaults(fn=cmd_remote)
 
-    tr = sub.add_parser("track", help="pick a campaign to keep in sync (local or remote)")
+    pj = sub.add_parser("project", help="manage projects (shared Drive folder + Discord webhook)")
+    pjs = pj.add_subparsers(dest="paction", required=True)
+    pjs.add_parser("list", help="list projects").set_defaults(fn=cmd_project_list)
+    for verb, fn in (("new", cmd_project_new), ("set", cmd_project_set)):
+        sp = pjs.add_parser(verb, help=f"{verb} a project")
+        sp.add_argument("name")
+        sp.add_argument("--remote", dest="proj_remote", help="rclone path to the shared Drive folder")
+        sp.add_argument("--webhook", help="Discord webhook URL ('' to clear)")
+        sp.add_argument("--thread-id", dest="thread_id", help="Discord thread id to post into ('' to clear)")
+        sp.set_defaults(fn=fn)
+    use = pjs.add_parser("use", help="switch active project")
+    use.add_argument("name")
+    use.set_defaults(fn=cmd_project_use)
+    show = pjs.add_parser("show", help="show a project (default: active)")
+    show.add_argument("name", nargs="?")
+    show.set_defaults(fn=cmd_project_show)
+    rm = pjs.add_parser("rm", help="remove a project (Drive folder untouched)")
+    rm.add_argument("name")
+    rm.set_defaults(fn=cmd_project_rm)
+
+    tr = sub.add_parser("track", help="pick a campaign in the active project to keep in sync")
     tr.add_argument("name", nargs="?")
     tr.set_defaults(fn=cmd_track)
-
-    sub.add_parser("untrack", help="stop tracking a campaign").set_defaults(fn=cmd_untrack)
+    sub.add_parser("untrack", help="stop tracking the active campaign").set_defaults(fn=cmd_untrack)
 
     st = sub.add_parser("status", help="show sync state of the tracked campaign")
     st.add_argument("campaign", nargs="?")
@@ -421,7 +579,6 @@ def main() -> int:
     w.set_defaults(fn=cmd_watch)
 
     args = p.parse_args()
-    args.remote = resolve_remote(args.remote)
     if args.cmd != "list" and not have_rclone():
         print("rclone not found on PATH. Install it and run `rclone config`.", file=sys.stderr)
         return 2

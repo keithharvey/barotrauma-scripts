@@ -3,3 +3,4 @@ __pycache__/
 *.save
 *_CharacterData.xml
 .env
+barosync.json
