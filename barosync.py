@@ -139,6 +139,17 @@ def remote_mtime(remote: str, name: str) -> float | None:
     return max(times) if times else None
 
 
+def drive_url(remote: str, name: str) -> str | None:
+    """Deep link to the campaign folder on Google Drive (only opens for those with access)."""
+    r = subprocess.run(rclone_args("lsjson", "--dirs-only", remote), capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    for it in json.loads(r.stdout):
+        if it.get("Name") == name and it.get("ID"):
+            return f"https://drive.google.com/drive/folders/{it['ID']}"
+    return None
+
+
 def fmt_age(ts: float | None) -> str:
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "—"
 
@@ -494,6 +505,8 @@ def cmd_status(args) -> int:
     print(f"project  : {cfg['active']['project']}")
     print(f"campaign : {name}")
     print(f"remote   : {remote}/{name}")
+    if url := drive_url(remote, name):
+        print(f"drive    : {url}")
     print(f"local    : {fmt_age(lm)}")
     print(f"remote at: {fmt_age(rm)}")
     print(f"last sync: {fmt_age(last) if last else '—'}")
