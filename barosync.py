@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -16,11 +17,28 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CONFIG_FILE = HERE / "barosync.json"
+ENV_FILE = HERE / ".env"
 DEFAULT_REMOTE = "BazziteBackups:Barotrauma-Saves"
+
+
+def load_dotenv() -> None:
+    if not ENV_FILE.exists():
+        return
+    for line in ENV_FILE.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
 def base_remote() -> str:
     return os.environ.get("BAROTRAUMA_REMOTE") or DEFAULT_REMOTE
+
+
+def rclone_args(*args: str) -> list[str]:
+    flags = shlex.split(os.environ.get("BAROTRAUMA_RCLONE_FLAGS", ""))
+    return ["rclone", *flags, *args]
 
 
 def cfg_load() -> dict:
@@ -59,7 +77,7 @@ def have_rclone() -> bool:
 
 
 def rclone(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["rclone", *args], check=True)
+    return subprocess.run(rclone_args(*args), check=True)
 
 
 class Save:
@@ -107,14 +125,14 @@ def _parse_modtime(s: str) -> float:
 
 
 def remote_saves(remote: str) -> list[str]:
-    r = subprocess.run(["rclone", "lsf", "--dirs-only", remote], capture_output=True, text=True)
+    r = subprocess.run(rclone_args("lsf", "--dirs-only", remote), capture_output=True, text=True)
     if r.returncode != 0:
         return []
     return sorted(line.rstrip("/") for line in r.stdout.splitlines() if line.strip())
 
 
 def remote_mtime(remote: str, name: str) -> float | None:
-    r = subprocess.run(["rclone", "lsjson", f"{remote}/{name}"], capture_output=True, text=True)
+    r = subprocess.run(rclone_args("lsjson", f"{remote}/{name}"), capture_output=True, text=True)
     if r.returncode != 0:
         return None
     times = [_parse_modtime(it["ModTime"]) for it in json.loads(r.stdout) if not it.get("IsDir")]
@@ -135,12 +153,13 @@ def fmt_size(n: int) -> str:
 
 
 def notify(proj: dict, content: str) -> None:
-    wh = proj.get("webhook")
+    wh = proj.get("webhook") or os.environ.get("DISCORD_WEBHOOK")
     if not wh:
         return
     url = wh
-    if proj.get("thread_id"):
-        url += ("&" if "?" in url else "?") + "thread_id=" + str(proj["thread_id"])
+    thread = proj.get("thread_id") or os.environ.get("DISCORD_THREAD_ID")
+    if thread:
+        url += ("&" if "?" in url else "?") + "thread_id=" + str(thread)
     data = json.dumps({"content": content}).encode()
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
     try:
@@ -578,6 +597,7 @@ def main() -> int:
     w.add_argument("--force-pull", action="store_true", help="first tick: download remote, ignore conflict")
     w.set_defaults(fn=cmd_watch)
 
+    load_dotenv()
     args = p.parse_args()
     if args.cmd != "list" and not have_rclone():
         print("rclone not found on PATH. Install it and run `rclone config`.", file=sys.stderr)
